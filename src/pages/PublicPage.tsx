@@ -10,7 +10,9 @@ import {
   Map as MapIcon,
   Search,
 } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, missingSupabaseEnv } from '@/lib/supabase';
+import { describeError, type ErrorInfo } from '@/lib/errors';
+import { ErrorAlert } from '@/components/ErrorAlert';
 import type { VenueWithLinks } from '@/lib/types';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { Toast } from '@/components/Toast';
@@ -33,6 +35,7 @@ export default function PublicPage() {
   const { slug } = useParams<{ slug: string }>();
   const [venue, setVenue] = useState<VenueWithLinks | null>(null);
   const [status, setStatus] = useState<'loading' | 'found' | 'notfound' | 'error'>('loading');
+  const [loadError, setLoadError] = useState<ErrorInfo | null>(null);
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -40,18 +43,38 @@ export default function PublicPage() {
     let cancelled = false;
 
     async function load() {
-      if (!slug || !isSupabaseConfigured) {
+      if (!slug) {
         if (!cancelled) setStatus('notfound');
         return;
       }
-      const { data, error } = await supabase
-        .from('venues')
-        .select('*, custom_links(*)')
-        .eq('slug', slug.toLowerCase())
-        .maybeSingle();
+      if (!isSupabaseConfigured) {
+        if (!cancelled) {
+          setLoadError({
+            message: 'Supabase не настроен: отсутствуют переменные окружения.',
+            details: missingSupabaseEnv.map((key) => `missing: ${key}`),
+          });
+          setStatus('error');
+        }
+        return;
+      }
+      let data;
+      let error: unknown;
+      try {
+        const res = await supabase
+          .from('venues')
+          .select('*, custom_links(*)')
+          .eq('slug', slug.toLowerCase())
+          .maybeSingle();
+        data = res.data;
+        error = res.error ? { ...res.error, status: res.status } : null;
+      } catch (err) {
+        error = err;
+      }
 
       if (cancelled) return;
       if (error) {
+        console.error('Supabase venues load error:', error);
+        setLoadError(describeError(error, 'venues.select'));
         setStatus('error');
         return;
       }
@@ -106,12 +129,16 @@ export default function PublicPage() {
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 text-center">
         <ThemeToggle className="fixed right-4 top-4" />
         <div className="text-5xl">🔍</div>
-        <h1 className="text-xl font-bold">Страница не найдена</h1>
-        <p className="max-w-xs text-sm text-neutral-500 dark:text-neutral-400">
-          {status === 'error'
-            ? 'Не удалось загрузить страницу. Попробуйте ещё раз.'
-            : 'Заведение с таким адресом не существует или ещё не создано.'}
-        </p>
+        <h1 className="text-xl font-bold">
+          {status === 'error' ? 'Ошибка загрузки страницы' : 'Страница не найдена'}
+        </h1>
+        {status === 'error' && loadError ? (
+          <ErrorAlert error={loadError} className="w-full max-w-sm" />
+        ) : (
+          <p className="max-w-xs text-sm text-neutral-500 dark:text-neutral-400">
+            Заведение с таким адресом не существует или ещё не создано.
+          </p>
+        )}
         <Link to="/login" className="btn-ghost mt-2">
           Вход для владельцев
         </Link>

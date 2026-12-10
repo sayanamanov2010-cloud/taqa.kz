@@ -1,15 +1,17 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Loader2, Lock, Mail } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, missingSupabaseEnv } from '@/lib/supabase';
 import { ThemeToggle } from '@/components/ThemeToggle';
+import { ErrorAlert } from '@/components/ErrorAlert';
+import { describeError, type ErrorInfo } from '@/lib/errors';
 
 export default function LoginPage() {
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isSignUp, setIsSignUp] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ErrorInfo | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -19,29 +21,44 @@ export default function LoginPage() {
     setInfo(null);
 
     if (!isSupabaseConfigured) {
-      setError('Сервис временно недоступен. Попробуйте позже.');
+      setError({
+        message: 'Supabase не настроен: отсутствуют переменные окружения.',
+        details: missingSupabaseEnv.map((key) => `missing: ${key}`),
+      });
       return;
     }
 
     setLoading(true);
-    const { data, error: authError } = isSignUp
-      ? await supabase.auth.signUp({ email, password })
-      : { data: null, error: (await supabase.auth.signInWithPassword({ email, password })).error };
-    setLoading(false);
+    let authError: unknown = null;
+    let hasSession = false;
+    try {
+      if (isSignUp) {
+        const res = await supabase.auth.signUp({ email, password });
+        authError = res.error;
+        hasSession = Boolean(res.data?.session);
+      } else {
+        const res = await supabase.auth.signInWithPassword({ email, password });
+        authError = res.error;
+        hasSession = Boolean(res.data?.session);
+      }
+    } catch (err) {
+      authError = err;
+    } finally {
+      setLoading(false);
+    }
 
     if (authError) {
-      const msg = authError.message;
-      if (msg.includes('Invalid login')) setError('Неверный email или пароль.');
-      else if (msg.includes('already registered')) setError('Пользователь с таким email уже зарегистрирован.');
-      else if (msg.includes('Password should be at least')) setError('Пароль должен содержать минимум 6 символов.');
-      else if (msg.includes('valid email')) setError('Введите корректный email.');
-      else setError('Не удалось выполнить вход. Попробуйте ещё раз.');
+      console.error('Supabase auth error:', authError);
+      setError(describeError(authError, isSignUp ? 'auth.signUp' : 'auth.signInWithPassword'));
       return;
     }
 
     // Подтверждение почты отключено: после регистрации сразу приходит сессия.
-    if (!data?.session) {
-      setError('Аккаунт создан, но войти не удалось. Попробуйте войти вручную.');
+    if (!hasSession) {
+      setError({
+        message: 'Аккаунт создан, но сессия не получена. Попробуйте войти вручную.',
+        details: ['session: null'],
+      });
       setIsSignUp(false);
       return;
     }
@@ -98,9 +115,7 @@ export default function LoginPage() {
           </label>
 
           {error && (
-            <p className="rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">
-              {error}
-            </p>
+            <ErrorAlert error={error} />
           )}
           {info && (
             <p className="rounded-xl bg-brand-50 px-4 py-3 text-sm text-brand-700 dark:bg-brand-950/40 dark:text-brand-300">

@@ -17,7 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { useSession } from '@/lib/AuthContext';
+import { useAuth } from '@/lib/AuthContext';
+import { describeError, plainError, type ErrorInfo } from '@/lib/errors';
+import { ErrorAlert } from '@/components/ErrorAlert';
 import type { CustomLink, VenueWithLinks } from '@/lib/types';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { Toast } from '@/components/Toast';
@@ -37,14 +39,14 @@ function normalizeSlug(raw: string) {
 }
 
 export default function DashboardPage() {
-  const session = useSession();
+  const { session, ready: authReady, error: authError } = useAuth();
   const navigate = useNavigate();
   const [venue, setVenue] = useState<VenueWithLinks | null>(null);
   const [draftLinks, setDraftLinks] = useState<DraftLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ErrorInfo | null>(null);
   const [slugError, setSlugError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -54,15 +56,24 @@ export default function DashboardPage() {
     let cancelled = false;
 
     async function load() {
-      const { data, error: err } = await supabase
-        .from('venues')
-        .select('*, custom_links(*)')
-        .eq('user_id', session!.user.id)
-        .maybeSingle();
+      let data;
+      let err: unknown = null;
+      try {
+        const res = await supabase
+          .from('venues')
+          .select('*, custom_links(*)')
+          .eq('user_id', session!.user.id)
+          .maybeSingle();
+        data = res.data;
+        if (res.error) err = { ...res.error, status: res.status };
+      } catch (e) {
+        err = e;
+      }
 
       if (cancelled) return;
       if (err) {
-        setError('Не удалось загрузить данные.');
+        console.error('Supabase venues load error:', err);
+        setError(describeError(err, 'venues.select'));
         setLoading(false);
         return;
       }
@@ -115,7 +126,7 @@ export default function DashboardPage() {
       return;
     }
     if (!venue.name.trim()) {
-      setError('Укажите название заведения');
+      setError(plainError('Укажите название заведения'));
       return;
     }
 
@@ -135,38 +146,53 @@ export default function DashboardPage() {
     };
 
     let saved: VenueWithLinks | null = null;
-    let saveError: string | null = null;
+    let saveError: unknown = null;
+    const op = venue.id ? 'venues.update' : 'venues.insert';
 
-    if (venue.id) {
-      const { data, error: err } = await supabase
-        .from('venues')
-        .update(payload)
-        .eq('id', venue.id)
-        .select('*, custom_links(*)')
-        .maybeSingle();
-      if (err) saveError = err.message;
-      saved = data;
-    } else {
-      const { data, error: err } = await supabase
-        .from('venues')
-        .insert(payload)
-        .select('*, custom_links(*)')
-        .maybeSingle();
-      if (err) saveError = err.message;
-      saved = data;
+    try {
+      const res = venue.id
+        ? await supabase
+            .from('venues')
+            .update(payload)
+            .eq('id', venue.id)
+            .select('*, custom_links(*)')
+            .maybeSingle()
+        : await supabase
+            .from('venues')
+            .insert(payload)
+            .select('*, custom_links(*)')
+            .maybeSingle();
+      if (res.error) saveError = { ...res.error, status: res.status };
+      else if (!res.data) {
+        saveError = {
+          message: 'Supabase не вернул сохранённую запись (0 строк). Возможно, запись не принадлежит текущему пользователю.',
+          status: res.status,
+        };
+      }
+      saved = res.data;
+    } catch (e) {
+      saveError = e;
     }
 
     if (saveError || !saved) {
       setSaving(false);
-      if (saveError?.includes('duplicate key')) {
+      console.error('Supabase save error:', saveError);
+      const info = describeError(saveError, op);
+      const code = (saveError as { code?: string } | null)?.code;
+      if (code === '23505' || info.message.includes('duplicate key')) {
         setSlugError('Этот адрес уже занят, попробуйте другой');
-      } else if (saveError?.includes('row-level security')) {
-        setError('Не удалось сохранить. Войдите в аккаунт заново.');
-      } else {
-        setError('Не удалось сохранить изменения. Попробуйте ещё раз.');
       }
+      setError(info);
       return;
     }
+
+    const linkErrors: ErrorInfo[] = [];
+    const track = (label: string, res: { error: unknown; status?: number }) => {
+      if (res.error) {
+        console.error(`Supabase ${label} error:`, res.error);
+        linkErrors.push(describeError({ ...(res.error as object), status: res.status }, label));
+      }
+    };
 
     // Replace custom links wholesale, preserving order.
     const existing = saved.custom_links ?? [];
@@ -177,13 +203,14 @@ export default function DashboardPage() {
     );
     const toDelete = existing.filter((e) => !keptIds.has(e.id));
     if (toDelete.length > 0) {
-      await supabase
+      const res = await supabase
         .from('custom_links')
         .delete()
         .in(
           'id',
           toDelete.map((d) => d.id)
         );
+      track('custom_links.delete', res);
     }
 
     for (let i = 0; i < draftLinks.length; i++) {
@@ -191,28 +218,39 @@ export default function DashboardPage() {
       if (!d.title.trim() || !d.url.trim()) continue;
       const isExisting = existing.some((e) => e.id === d.key);
       if (isExisting) {
-        await supabase
+        const res = await supabase
           .from('custom_links')
           .update({ title: d.title.trim(), url: d.url.trim(), sort_order: i })
           .eq('id', d.key);
+        track('custom_links.update', res);
       } else {
-        await supabase
+        const res = await supabase
           .from('custom_links')
           .insert({ venue_id: saved.id, title: d.title.trim(), url: d.url.trim(), sort_order: i });
+        track('custom_links.insert', res);
       }
     }
 
-    const { data: refreshed } = await supabase
+    const refreshRes = await supabase
       .from('venues')
       .select('*, custom_links(*)')
       .eq('id', saved.id)
       .maybeSingle();
+    track('venues.select', refreshRes);
+    const refreshed = refreshRes.data;
 
     setSaving(false);
     if (refreshed) {
       const links = [...(refreshed.custom_links ?? [])].sort((a, b) => a.sort_order - b.sort_order);
       setVenue({ ...refreshed, custom_links: links });
       setDraftLinks(links.map((l: CustomLink) => ({ key: l.id, title: l.title, url: l.url })));
+    }
+    if (linkErrors.length > 0) {
+      setError({
+        message: linkErrors[0].message,
+        details: linkErrors.flatMap((e) => (e === linkErrors[0] ? e.details : [`${e.message}`, ...e.details])),
+      });
+      return;
     }
     showToast('Изменения сохранены!');
   }
@@ -227,11 +265,11 @@ export default function DashboardPage() {
     if (!file || !session) return;
 
     if (!ALLOWED_AVATAR_TYPES.includes(file.type)) {
-      setError('Выберите изображение (PNG, JPG, WEBP или GIF).');
+      setError(plainError('Выберите изображение (PNG, JPG, WEBP или GIF).'));
       return;
     }
     if (file.size > MAX_AVATAR_SIZE) {
-      setError('Файл слишком большой. Максимальный размер — 2 МБ.');
+      setError(plainError('Файл слишком большой. Максимальный размер — 2 МБ.'));
       return;
     }
 
@@ -240,14 +278,21 @@ export default function DashboardPage() {
     const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
     const path = `${session.user.id}/${crypto.randomUUID()}.${ext}`;
 
-    const { error: uploadError } = await supabase.storage.from('avatars').upload(path, file, {
-      contentType: file.type,
-      upsert: false,
-    });
+    let uploadError: unknown = null;
+    try {
+      const res = await supabase.storage.from('avatars').upload(path, file, {
+        contentType: file.type,
+        upsert: false,
+      });
+      uploadError = res.error;
+    } catch (e) {
+      uploadError = e;
+    }
 
     if (uploadError) {
       setUploading(false);
-      setError('Не удалось загрузить изображение. Попробуйте ещё раз.');
+      console.error('Supabase storage upload error:', uploadError);
+      setError(describeError(uploadError, 'storage.avatars.upload'));
       return;
     }
 
@@ -275,6 +320,27 @@ export default function DashboardPage() {
     return <Navigate to="/login" replace />;
   }
 
+  // Wait for the initial session check before deciding to redirect.
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <Loader2 size={28} className="animate-spin text-brand-500" />
+      </div>
+    );
+  }
+
+  if (authError && !session) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 px-6">
+        <h1 className="text-xl font-bold">Ошибка проверки сессии</h1>
+        <ErrorAlert error={authError} className="w-full max-w-md" />
+        <Link to="/login" className="btn-ghost">
+          Перейти ко входу
+        </Link>
+      </div>
+    );
+  }
+
   if (!session) {
     return <Navigate to="/login" replace />;
   }
@@ -287,7 +353,13 @@ export default function DashboardPage() {
     );
   }
 
-  if (!venue) return null;
+  if (!venue) {
+    return (
+      <div className="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center gap-4 px-5">
+        <ErrorAlert error={error ?? plainError('Данные заведения не загружены.')} />
+      </div>
+    );
+  }
 
   const pageUrl = `${window.location.origin}/${venue.slug || ''}`;
 
@@ -301,7 +373,12 @@ export default function DashboardPage() {
           <ThemeToggle />
           <button
             onClick={async () => {
-              await supabase.auth.signOut();
+              const { error: signOutError } = await supabase.auth.signOut();
+              if (signOutError) {
+                console.error('Supabase signOut error:', signOutError);
+                setError(describeError(signOutError, 'auth.signOut'));
+                return;
+              }
               navigate('/login');
             }}
             aria-label="Выйти"
@@ -327,11 +404,7 @@ export default function DashboardPage() {
         </Link>
       )}
 
-      {error && (
-        <p className="mt-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-600 dark:bg-red-950/40 dark:text-red-400">
-          {error}
-        </p>
-      )}
+      {error && <ErrorAlert error={error} className="mt-4" />}
 
       {/* Основная информация */}
       <section className="card mt-5 animate-fade-up" style={{ animationDelay: '60ms' }}>
